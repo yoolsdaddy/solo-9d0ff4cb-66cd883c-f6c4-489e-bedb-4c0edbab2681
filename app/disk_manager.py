@@ -11,6 +11,14 @@
   换盘、读盘，并对“当前挂载的盘”发起新写入(同样进入队列)。
 * 每个块有独立锁，不同块的写入可以真正并行；同一把块锁保证同块写入串行、
   落盘的整块写入不会撕裂。
+* 每份盘预留最后一个物理块(``SPARE_BLOCK``)作为“备用块”。运维可把当前盘上
+  的可疑块迁移到备用块：迁移时复制该块当时的完整内容，并在元数据中登记
+  “逻辑块 -> 备用块”的对应关系；之后仍用原块号读写，实际落到备用块。
+  原物理位置的字节保持迁移时的样子，供排查使用。每份盘只有一个备用块，
+  已占用时拒绝再次迁移；迁移与正在落盘的写入通过物理块锁串行，先落盘的
+  写入会被复制进备用块，迁移后才落盘的写入(包括早已排队的写入)则直接写
+  备用块。对应关系持久化在 ``disks.json``，进程/容器重启后仍然有效；
+  重新播种会恢复原位置并腾出备用块。
 """
 
 from __future__ import annotations
@@ -20,12 +28,14 @@ import os
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 BLOCK_SIZE = 64
 BLOCK_COUNT = 32
 META_FILENAME = "disks.json"
+SPARE_SUFFIX = ".spare"
 
 
 class DiskError(Exception):
@@ -40,14 +50,34 @@ class SimulatedFlushError(DiskError):
     """模拟落盘失败。"""
 
 
+class SpareOccupiedError(DiskError):
+    """该盘唯一的备用块已被占用，拒绝再次迁移。"""
+
+
 @dataclass
 class DiskInfo:
     disk_id: str
     name: str
     filename: str
+    # 逻辑块号 -> 备用块的对应关系；None 表示备用块空闲
+    spare_block: Optional[int] = None
+    spare_filename: Optional[str] = None
+
+    def to_meta_dict(self) -> dict:
+        """写入 disks.json 的持久化字段。"""
+        return {
+            "disk_id": self.disk_id,
+            "name": self.name,
+            "filename": self.filename,
+            "spare_block": self.spare_block,
+            "spare_filename": self.spare_filename,
+        }
 
     def to_dict(self) -> dict:
-        return {"disk_id": self.disk_id, "name": self.name, "filename": self.filename}
+        """返回给前端的字段（附派生状态）。"""
+        data = self.to_meta_dict()
+        data["spare_occupied"] = self.spare_block is not None
+        return data
 
 
 @dataclass
@@ -63,6 +93,8 @@ class PendingWrite:
     note: str = ""
     status: str = "pending"  # pending / done / stale / failed
     error: str = ""
+    location: str = ""       # 落盘位置: original / spare（done 后有值）
+    epoch: int = 0           # 发起时的状态纪元，用于识别中途重新播种
 
     def to_dict(self) -> dict:
         return {
@@ -77,6 +109,7 @@ class PendingWrite:
             "note": self.note,
             "status": self.status,
             "error": self.error,
+            "location": self.location,
         }
 
 
@@ -95,9 +128,12 @@ class DiskManager:
         self._block_locks: Dict[int, threading.Lock] = {
             i: threading.Lock() for i in range(BLOCK_COUNT)
         }
+        # 每份盘一把迁移锁，保证同一块盘的备用块只会被一个迁移占用
+        self._spare_locks: Dict[str, threading.Lock] = {}
         self.disks: Dict[str, DiskInfo] = {}
         self.mounted_id: Optional[str] = None
         self.mount_generation = 0
+        self.epoch = 1                           # 重新播种会 +1，识别跨播种的旧写入
         self.gate_open = True                    # True=放行, False=暂停
         self.fail_simulation = False
         self.pending: Dict[str, PendingWrite] = {}
@@ -112,9 +148,30 @@ class DiskManager:
             with open(self.meta_path, "r", encoding="utf-8") as fh:
                 meta = json.load(fh)
             for item in meta["disks"]:
-                info = DiskInfo(**item)
+                info = DiskInfo(
+                    disk_id=item["disk_id"],
+                    name=item["name"],
+                    filename=item["filename"],
+                    spare_block=item.get("spare_block"),
+                    spare_filename=item.get("spare_filename"),
+                )
                 if not os.path.exists(self._path_for(info)):
                     raise DiskError(f"镜像文件缺失: {info.filename}")
+                if info.spare_block is not None:
+                    if not (0 <= info.spare_block < BLOCK_COUNT):
+                        raise DiskError(f"备用块对应块号越界: {info.spare_block}")
+                    info.spare_filename = info.spare_filename or self._spare_filename(info)
+                    spare_path = self._spare_path(info)
+                    if not os.path.exists(spare_path):
+                        raise DiskError(f"备用块文件缺失: {info.spare_filename}")
+                    if os.path.getsize(spare_path) != BLOCK_SIZE:
+                        raise DiskError(f"备用块文件长度异常: {info.spare_filename}")
+                else:
+                    # 备用块空闲时清掉可能残留的失败迁移文件，保证镜像目录干净
+                    info.spare_filename = None
+                    stray = self._spare_path_with_name(info, self._spare_filename(info))
+                    if os.path.exists(stray):
+                        os.remove(stray)
                 self.disks[info.disk_id] = info
         else:
             seeds = [
@@ -139,23 +196,39 @@ class DiskManager:
                 fh.write(_seed_block_content(info.name, block))
 
     def reseed(self) -> None:
-        """重新生成两份镜像并恢复初始状态（演练重置）。"""
-        with self._lock:
-            for info in self.disks.values():
-                self._seed_image(info)
-            self.pending.clear()
-            self.gate_open = True
-            self.fail_simulation = False
-            first = sorted(self.disks.values(), key=lambda d: d.filename)[0]
-            self.mounted_id = first.disk_id
-            self.mount_generation = 1
-            self._log("reseed", "两份镜像已重新生成，槽位与写入门已重置")
+        """重新生成两份镜像并恢复初始状态（演练重置）。
+
+        先按块号顺序拿齐所有块锁，再改镜像/元数据，避免与正在落盘的写入或
+        正在执行的迁移交错；所有块锁都在全局锁之前获取，与读写路径的加锁
+        顺序一致，不会死锁。
+        """
+        with ExitStack() as stack:
+            for block in range(BLOCK_COUNT):
+                stack.enter_context(self._block_locks[block])
+            with self._lock:
+                for info in self.disks.values():
+                    self._seed_image(info)
+                    # 恢复原位置并腾出备用块
+                    info.spare_block = None
+                    info.spare_filename = None
+                    stray = self._spare_path_with_name(info, self._spare_filename(info))
+                    if os.path.exists(stray):
+                        os.remove(stray)
+                self._write_meta()
+                self.pending.clear()
+                self.epoch += 1
+                self.gate_open = True
+                self.fail_simulation = False
+                first = sorted(self.disks.values(), key=lambda d: d.filename)[0]
+                self.mounted_id = first.disk_id
+                self.mount_generation = 1
+                self._log("reseed", "两份镜像已重新生成，原位置已恢复，备用块已腾空")
 
     def _write_meta(self) -> None:
         tmp = self.meta_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(
-                {"disks": [d.to_dict() for d in self.disks.values()]},
+                {"disks": [d.to_meta_dict() for d in self.disks.values()]},
                 fh,
                 ensure_ascii=False,
                 indent=2,
@@ -164,6 +237,32 @@ class DiskManager:
 
     def _path_for(self, info: DiskInfo) -> str:
         return os.path.join(self.data_dir, info.filename)
+
+    @staticmethod
+    def _spare_filename(info: DiskInfo) -> str:
+        return info.filename + SPARE_SUFFIX
+
+    def _spare_path_with_name(self, info: DiskInfo, spare_filename: str) -> str:
+        return os.path.join(self.data_dir, spare_filename)
+
+    def _spare_path(self, info: DiskInfo) -> str:
+        return self._spare_path_with_name(
+            info, info.spare_filename or self._spare_filename(info)
+        )
+
+    def _spare_lock(self, disk_id: str) -> threading.Lock:
+        with self._lock:
+            return self._spare_locks.setdefault(disk_id, threading.Lock())
+
+    def _target_for(self, info: DiskInfo, block: int):
+        """返回逻辑块实际读写目标 (路径, 偏移, 位置标记)。
+
+        调用方必须已持有该逻辑块的块锁(或持有全局锁)，保证与迁移互斥：
+        迁移改写对应关系时也持有同一把块锁。
+        """
+        if info.spare_block == block:
+            return self._spare_path(info), 0, "spare"
+        return self._path_for(info), block * BLOCK_SIZE, "original"
 
     # ------------------------------------------------------------------ 日志
     def _log(self, kind: str, message: str) -> None:
@@ -241,15 +340,44 @@ class DiskManager:
             raise DiskError("槽位未挂载任何盘，无法读写")
         return self.disks[self.mounted_id]
 
+    def _ensure_same_mount(self, disk_id: str, generation: int) -> None:
+        """迁移途中的挂载一致性核对（调用方持有全局锁）。"""
+        if self.mounted_id != disk_id or self.mount_generation != generation:
+            raise StaleWriteError(
+                "迁移失效：迁移期间槽位发生过换盘/拔盘，原位置与备用块均未改动"
+            )
+
+    def _ensure_same_epoch(self, epoch: int) -> None:
+        """迁移途中若发生重新播种，拒绝本次迁移（调用方持有全局锁）。"""
+        if self.epoch != epoch:
+            raise StaleWriteError(
+                "迁移失效：迁移期间重新播种过镜像，原位置与备用块均未改动"
+            )
+
     # ------------------------------------------------------------------ 读
-    def read_block(self, block: int) -> dict:
+    def read_block(self, block: int, source: str = "logical") -> dict:
+        """读取当前挂载盘的逻辑块。
+
+        ``source="logical"`` 按“块 -> 备用块”对应关系读取（迁走后读备用块）；
+        ``source="original"`` 强制读取原物理位置，用于迁移后排查留存的字节。
+        """
         with self._lock:
             info = self._require_mounted()
             self._validate(block, b"x" * BLOCK_SIZE)  # 只校验块号
-        # 读也拿块锁，保证不会读到正在写一半的块
+        # 读也拿块锁，保证不会读到正在写一半的块，也不会与迁移交错
         with self._block_locks[block]:
-            with open(self._path_for(info), "rb") as fh:
-                fh.seek(block * BLOCK_SIZE)
+            with self._lock:
+                if source == "original":
+                    path, offset, location = (
+                        self._path_for(info),
+                        block * BLOCK_SIZE,
+                        "original",
+                    )
+                else:
+                    path, offset, location = self._target_for(info, block)
+                spare_block = info.spare_block
+            with open(path, "rb") as fh:
+                fh.seek(offset)
                 data = fh.read(BLOCK_SIZE)
         if len(data) != BLOCK_SIZE:
             raise DiskError("镜像读取长度异常，镜像可能已损坏")
@@ -258,7 +386,108 @@ class DiskManager:
             "disk_name": info.name,
             "block": block,
             "data": data.decode("latin-1"),
+            "location": location,
+            "spare_block": spare_block,
+            "spare_occupied": spare_block is not None,
         }
+
+    # ------------------------------------------------------------------ 迁移
+    def migrate_to_spare(self, block: int) -> dict:
+        """把当前挂载盘上的可疑块迁移到该盘唯一的备用块。
+
+        迁移复制该块“此刻”的完整内容；与同块写入共用块锁，因此先落盘的写入
+        会被带到备用块，迁移后再落盘的写入会直接写到备用块。原物理位置的
+        字节保持迁移时的样子，供排查。失败模拟开启时直接失败，不留任何痕迹。
+        """
+        with self._lock:
+            info = self._require_mounted()
+            self._validate(block, b"x" * BLOCK_SIZE)
+            mount_generation = self.mount_generation
+            mounted_id = info.disk_id
+            epoch = self.epoch
+        spare_lock = self._spare_lock(info.disk_id)
+        with spare_lock:
+            # 先做一次快速检查，尽量不占用块锁
+            with self._lock:
+                if info.spare_block is not None:
+                    raise SpareOccupiedError(
+                        f"{info.name} 的备用块已被块 {info.spare_block} 占用，拒绝再次迁移"
+                    )
+                if self.fail_simulation:
+                    raise SimulatedFlushError(
+                        "模拟落盘失败：迁移未执行，原位置与备用块均未改动"
+                    )
+                self._ensure_same_mount(mounted_id, mount_generation)
+                self._ensure_same_epoch(epoch)
+
+            spare_name = self._spare_filename(info)
+            spare_path = self._spare_path_with_name(info, spare_name)
+            tmp_path = spare_path + ".tmp"
+
+            with self._block_locks[block]:
+                # 拿块锁后二次核对：槽位、该块内容与备用块都可能已变化
+                with self._lock:
+                    self._ensure_same_epoch(epoch)
+                    self._ensure_same_mount(mounted_id, mount_generation)
+                    if info.spare_block is not None:
+                        raise SpareOccupiedError(
+                            f"{info.name} 的备用块已被块 {info.spare_block} 占用，拒绝再次迁移"
+                        )
+                    if self.fail_simulation:
+                        raise SimulatedFlushError(
+                            "模拟落盘失败：迁移未执行，原位置与备用块均未改动"
+                        )
+                    src_path = self._path_for(info)
+
+                # 先复制到临时文件并落盘，再用 os.replace 原子就位；
+                # 任何失败都不会让半成品出现在备用块路径上
+                try:
+                    with open(src_path, "rb") as src:
+                        src.seek(block * BLOCK_SIZE)
+                        data = src.read(BLOCK_SIZE)
+                    if len(data) != BLOCK_SIZE:
+                        raise DiskError("迁移读取长度异常，镜像可能已损坏")
+                    with open(tmp_path, "wb") as dst:
+                        dst.write(data)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    os.replace(tmp_path, spare_path)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                    self._log(
+                        "migrate-fail",
+                        f"迁移失败：{info.name} 块{block} 原位置未改动，备用块仍空闲",
+                    )
+                    raise
+
+                # 原子地登记对应关系并持久化；登记失败则撤销并清理备用块文件
+                with self._lock:
+                    info.spare_block = block
+                    info.spare_filename = spare_name
+                    try:
+                        self._write_meta()
+                    except Exception:
+                        info.spare_block = None
+                        info.spare_filename = None
+                        if os.path.exists(spare_path):
+                            os.remove(spare_path)
+                        raise
+
+            self._log(
+                "migrate",
+                f"{info.name} 块{block} 已迁移到备用块（{spare_name}）；"
+                "后续仍用原块号读写，原位置字节保留供排查",
+            )
+            return {
+                "disk_id": info.disk_id,
+                "disk_name": info.name,
+                "block": block,
+                "spare_block": block,
+                "spare_filename": spare_name,
+                "spare_occupied": True,
+                "payload": data.decode("latin-1"),
+            }
 
     # ------------------------------------------------------------------ 写
     def write_block(
@@ -289,6 +518,7 @@ class DiskManager:
                     delay=delay,
                     created_at=time.time(),
                     note=note or "直接写入",
+                    epoch=self.epoch,
                 )
             else:
                 pw = PendingWrite(
@@ -301,6 +531,7 @@ class DiskManager:
                     delay=delay,
                     created_at=time.time(),
                     note=note or "暂停期间排队",
+                    epoch=self.epoch,
                 )
                 self.pending[pw.id] = pw
                 self._log(
@@ -363,7 +594,16 @@ class DiskManager:
         with self._lock:
             current_info = self.disks.get(self.mounted_id) if self.mounted_id else None
             current_generation = self.mount_generation
+            current_epoch = self.epoch
             fail = self.fail_simulation
+
+        # 0) 重新播种纪元变化：播种会重置代次，代次相同也不能让旧写入落到新镜像
+        if current_epoch != pw.epoch:
+            pw.status = "stale"
+            pw.error = "写入失效：期间重新播种过镜像，拒绝落盘（镜像保持播种内容）"
+            with self._lock:
+                self._log("stale", f"写入失效(跨播种): {pw.disk_name} 块{pw.block}")
+            raise StaleWriteError(pw.error)
 
         # 1) 失效判定：槽位代次变化（拔盘/换盘/插回原盘都会 +1）即拒绝
         if current_generation != pw.mount_generation or (
@@ -393,11 +633,19 @@ class DiskManager:
 
         # 3) 真正的整块写入，块锁保证定长、原子视图、不同块可并行
         with self._block_locks[pw.block]:
-            # 拿锁后二次核对，防止睡眠/等锁期间发生换盘
+            # 拿锁后二次核对，防止睡眠/等锁期间发生换盘或重新播种
             with self._lock:
                 gen2 = self.mount_generation
                 mounted2 = self.mounted_id
+                epoch2 = self.epoch
                 fail2 = self.fail_simulation
+                info2 = self.disks.get(mounted2) if mounted2 else None
+            if epoch2 != pw.epoch:
+                pw.status = "stale"
+                pw.error = "写入失效(二次核对)：期间重新播种过镜像"
+                with self._lock:
+                    self._log("stale", f"写入失效(二次核对/跨播种): 块{pw.block}")
+                raise StaleWriteError(pw.error)
             if gen2 != pw.mount_generation or mounted2 != pw.disk_id:
                 pw.status = "stale"
                 pw.error = f"写入失效：落盘前槽位代次已变为 {gen2}"
@@ -411,16 +659,23 @@ class DiskManager:
                     self._log("flush-fail", f"模拟落盘失败(二次核对): 块{pw.block}")
                 raise SimulatedFlushError(pw.error)
 
-            with open(self._path_for(current_info), "r+b") as fh:
-                fh.seek(pw.block * BLOCK_SIZE)
+            # 按“块 -> 备用块”的对应关系决定实际落盘位置：
+            # 迁移前已落盘的写入 -> 原位置(随后迁移会复制到备用块)；
+            # 迁移后才落盘的写入(即使早已排队) -> 备用块
+            with self._lock:
+                path, offset, location = self._target_for(info2, pw.block)
+            with open(path, "r+b") as fh:
+                fh.seek(offset)
                 fh.write(pw.payload)
                 fh.flush()
                 os.fsync(fh.fileno())
 
         pw.status = "done"
+        pw.location = location
         with self._lock:
+            where = "备用块" if location == "spare" else "原位置"
             self._log(
                 "write",
-                f"落盘成功: {current_info.name} 块{pw.block} "
+                f"落盘成功: {current_info.name} 块{pw.block}({where}) "
                 f"(代次{pw.mount_generation}, {len(pw.payload)}字节)",
             )

@@ -53,8 +53,10 @@
             <input type="number" id="block-num" min="0" max="31" value="0" />
           </label>
           <button id="btn-read" class="btn">读取该块</button>
+          <button id="btn-read-original" class="btn" title="强制读取原物理位置，用于迁移后排查">读取原位置(排查)</button>
         </div>
         <div class="readout">
+          <div>读取位置: <span id="read-location" class="hint">（未读取）</span></div>
           <div>文本视图: <code id="read-text">（未读取）</code></div>
           <div>十六进制: <code id="read-hex" class="hex"></code></div>
         </div>
@@ -69,6 +71,31 @@
           <span id="payload-counter" class="hint">0 / 64 字节</span>
           <button id="btn-write" class="btn btn-primary">发起写入</button>
         </div>
+      </section>
+
+      <!-- 可疑块迁移 -->
+      <section class="card wide">
+        <h2>③b 可疑块迁移到备用块</h2>
+        <p class="hint">
+          每份盘只有 <b>一个备用块</b>。选中当前盘的可疑块号迁到备用块后，逻辑块号不变，
+          后续读写自动落到备用块；原位置字节保留供排查。迁移失败（开启故障注入）时，
+          原位置仍可读写，备用块仍空闲。
+        </p>
+        <div class="form-row">
+          <label>可疑块号
+            <input type="number" id="migrate-block" min="0" max="31" value="0" />
+          </label>
+          <button id="btn-migrate" class="btn btn-warn">迁移该块到备用块</button>
+          <span id="migrate-hint" class="hint"></span>
+        </div>
+        <table class="table">
+          <thead>
+            <tr><th>盘</th><th>备用块状态</th><th>对应块号</th><th>备用块文件</th></tr>
+          </thead>
+          <tbody id="spare-tbody">
+            <tr><td colspan="4" class="hint">加载中…</td></tr>
+          </tbody>
+        </table>
       </section>
 
       <!-- 排队队列 -->

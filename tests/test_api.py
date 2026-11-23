@@ -119,3 +119,65 @@ def test_http_reseed(client):
     state = rv.get_json()["state"]
     assert state["gate_open"] is True
     assert "DIRTY" not in client.get("/api/blocks/0").get_json()["result"]["data"]
+
+
+# --------------------------------------------------------------- 备用块迁移 HTTP
+def test_http_migrate_and_read_follow_spare(client):
+    client.post("/api/blocks/4/write", json={"payload": _payload("SUSPICIOUS")})
+    rv = client.post("/api/blocks/4/migrate")
+    assert rv.status_code == 200
+    result = rv.get_json()["result"]
+    assert result["spare_block"] == 4
+    state = rv.get_json()["state"]
+    mounted = next(d for d in state["disks"] if d["disk_id"] == state["mounted"]["disk_id"])
+    assert mounted["spare_occupied"] is True
+    assert mounted["spare_block"] == 4
+    assert mounted["spare_filename"] == state["mounted"]["filename"] + ".spare"
+
+    rv = client.get("/api/blocks/4")
+    body = rv.get_json()["result"]
+    assert body["location"] == "spare"
+    assert body["data"].startswith("SUSPICIOUS")
+
+    rv = client.get("/api/blocks/4?source=original")
+    assert rv.get_json()["result"]["location"] == "original"
+    assert rv.get_json()["result"]["data"].startswith("SUSPICIOUS")
+
+    # 迁走后仍用原块号写入，落到备用块
+    client.post("/api/blocks/4/write", json={"payload": _payload("AFTER")})
+    assert client.get("/api/blocks/4").get_json()["result"]["data"].startswith("AFTER")
+    assert client.get("/api/blocks/4?source=original").get_json()["result"]["data"].startswith("SUSPICIOUS")
+
+
+def test_http_second_migration_returns_409(client):
+    assert client.post("/api/blocks/1/migrate").status_code == 200
+    rv = client.post("/api/blocks/2/migrate")
+    assert rv.status_code == 409
+    assert rv.get_json()["type"] == "SpareOccupiedError"
+
+
+def test_http_migration_failure_returns_500_and_allows_retry(client):
+    client.post("/api/blocks/6/write", json={"payload": _payload("PRE")})
+    client.post("/api/fail-simulation", json={"enabled": True})
+    rv = client.post("/api/blocks/6/migrate")
+    assert rv.status_code == 500
+    assert rv.get_json()["type"] == "SimulatedFlushError"
+    # 原位置仍可读写，备用块仍空闲
+    state = client.get("/api/state").get_json()["state"]
+    mounted = next(d for d in state["disks"] if d["disk_id"] == state["mounted"]["disk_id"])
+    assert mounted["spare_occupied"] is False
+    assert client.get("/api/blocks/6").get_json()["result"]["location"] == "original"
+    client.post("/api/fail-simulation", json={"enabled": False})
+    client.post("/api/blocks/6/write", json={"payload": _payload("AFTER-FAIL")})
+    assert client.get("/api/blocks/6").get_json()["result"]["data"].startswith("AFTER-FAIL")
+    assert client.post("/api/blocks/6/migrate").status_code == 200
+    assert client.get("/api/blocks/6").get_json()["result"]["location"] == "spare"
+
+
+def test_http_reseed_frees_spare(client):
+    client.post("/api/blocks/5/migrate")
+    client.post("/api/reseed")
+    state = client.get("/api/state").get_json()["state"]
+    assert all(d["spare_occupied"] is False for d in state["disks"])
+    assert client.get("/api/blocks/5").get_json()["result"]["location"] == "original"
+    assert client.post("/api/blocks/9/migrate").status_code == 200

@@ -12,6 +12,7 @@ from .disk_manager import (
     DiskError,
     DiskManager,
     SimulatedFlushError,
+    SpareOccupiedError,
     StaleWriteError,
 )
 
@@ -69,7 +70,10 @@ def create_app(data_dir: str | None = None) -> Flask:
 
     @app.get("/api/blocks/<int:block>")
     def read_block(block: int):
-        result = manager.read_block(block)
+        source = request.args.get("source", "logical")
+        if source not in ("logical", "original"):
+            raise DiskError("source 只支持 logical 或 original")
+        result = manager.read_block(block, source=source)
         return jsonify({"ok": True, "result": result})
 
     def _extract_payload(raw: str) -> bytes:
@@ -95,6 +99,16 @@ def create_app(data_dir: str | None = None) -> Flask:
         try:
             result = manager.write_block(block, payload, delay=delay, note=note)
         except StaleWriteError as exc:
+            return err(exc, 409)
+        except SimulatedFlushError as exc:
+            return err(exc, 500)
+        return jsonify({"ok": True, "result": result, "state": manager.snapshot()})
+
+    @app.post("/api/blocks/<int:block>/migrate")
+    def migrate_block(block: int):
+        try:
+            result = manager.migrate_to_spare(block)
+        except SpareOccupiedError as exc:
             return err(exc, 409)
         except SimulatedFlushError as exc:
             return err(exc, 500)

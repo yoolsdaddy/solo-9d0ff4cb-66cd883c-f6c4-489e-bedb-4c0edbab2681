@@ -104,6 +104,32 @@ function render() {
   }
   $("btn-unplug").disabled = !state.mounted;
 
+  // 备用块占用与对应块号
+  const st = $("spare-tbody");
+  st.innerHTML = "";
+  for (const disk of state.disks) {
+    const tr = document.createElement("tr");
+    const occupied = disk.spare_occupied;
+    tr.innerHTML = `
+      <td>${disk.name}${state.mounted && state.mounted.disk_id === disk.disk_id ? ' <span class="pill done">已挂载</span>' : ""}</td>
+      <td>${occupied
+        ? '<span class="pill failed">已占用</span> <span class="hint">(拒绝再次迁移)</span>'
+        : '<span class="pill done">空闲</span>'}</td>
+      <td>${occupied ? `<b>块 ${disk.spare_block}</b>（原块号仍可读写）` : '<span class="hint">—</span>'}</td>
+      <td>${occupied ? `<code>${disk.spare_filename}</code>` : '<span class="hint">—</span>'}</td>`;
+    st.appendChild(tr);
+  }
+  const mountedDisk = state.mounted
+    ? state.disks.find((d) => d.disk_id === state.mounted.disk_id)
+    : null;
+  const migBtn = $("btn-migrate");
+  migBtn.disabled = !mountedDisk || mountedDisk.spare_occupied;
+  $("migrate-hint").textContent = !mountedDisk
+    ? "槽位为空，无法迁移"
+    : mountedDisk.spare_occupied
+      ? `当前盘备用块已被块 ${mountedDisk.spare_block} 占用，迁移被禁用`
+      : `当前盘（${mountedDisk.name}）备用块空闲`;
+
   // 失败模拟提示
   $("fail-hint").textContent = state.fail_simulation
     ? "⚠ 已开启落盘失败模拟：接下来的写入会在真正写文件前报错，原块内容保持不变。"
@@ -119,6 +145,9 @@ function render() {
     for (const w of state.pending) {
       const tr = document.createElement("tr");
       const preview = w.payload.replace(/\./g, "·").slice(0, 24);
+      const loc = w.location === "spare"
+        ? '<span class="pill failed">备用块</span>'
+        : w.location === "original" ? '<span class="hint">原位置</span>' : "";
       tr.innerHTML = `
         <td><code>${w.id}</code></td>
         <td>${w.disk_name}</td>
@@ -126,7 +155,7 @@ function render() {
         <td>${w.mount_generation}</td>
         <td><code>${preview}</code></td>
         <td>${w.delay}s</td>
-        <td><span class="pill ${w.status}">${w.status}</span></td>
+        <td><span class="pill ${w.status}">${w.status}</span> ${loc}</td>
         <td></td>`;
       const td = tr.lastElementChild;
       const release = document.createElement("button");
@@ -178,8 +207,38 @@ async function doRead() {
     const data = await api(`/api/blocks/${block}`, { method: "GET" });
     $("read-text").textContent = data.result.data;
     $("read-hex").textContent = bytesToHex(data.result.data);
+    showLocation(data.result);
     toast(`已读取 ${data.result.disk_name} 块 ${block}`, "success");
   } catch (e) { toast(e.message, "error"); }
+}
+
+async function doReadOriginal() {
+  const block = Number($("block-num").value);
+  try {
+    const data = await api(`/api/blocks/${block}?source=original`, { method: "GET" });
+    $("read-text").textContent = data.result.data;
+    $("read-hex").textContent = bytesToHex(data.result.data);
+    showLocation(data.result);
+    toast(`已读取 ${data.result.disk_name} 块 ${block} 的原位置`, "info");
+  } catch (e) { toast(e.message, "error"); }
+}
+
+function showLocation(result) {
+  const loc = result.location === "spare"
+    ? `<b style="color:#fbbf24">备用块</b>（原块号 ${result.block}）`
+    : "原位置";
+  $("read-location").innerHTML = loc;
+}
+
+async function doMigrate() {
+  const block = Number($("migrate-block").value);
+  try {
+    const data = await api(`/api/blocks/${block}/migrate`);
+    toast(`块 ${data.result.block} 已迁移到备用块`, "success", 6000);
+  } catch (e) {
+    toast(`迁移未成功：${e.message}`, "error", 7000);
+  }
+  render();
 }
 
 async function doWrite() {
@@ -291,6 +350,8 @@ function bind() {
     render();
   };
   $("btn-read").onclick = doRead;
+  $("btn-read-original").onclick = doReadOriginal;
+  $("btn-migrate").onclick = doMigrate;
   $("btn-write").onclick = doWrite;
   $("btn-release-all").onclick = doReleaseAll;
   $("btn-concurrent").onclick = doConcurrent;

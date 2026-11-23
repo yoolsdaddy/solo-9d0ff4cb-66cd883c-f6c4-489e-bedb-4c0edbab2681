@@ -195,6 +195,129 @@ def main():
     _, recovered = call("GET", "/api/blocks/20")
     check("关闭故障注入后写入恢复正常", ok_status2 == 200 and recovered["result"]["data"].startswith("RECOVERED-WRITE"))
 
+    # 5. 可疑块迁移到备用块：迁走后原块号读写走备用块，原位置留作排查
+    call("POST", "/api/reseed")
+    call("POST", "/api/gate", {"open": True})
+    st = state()
+    mnt = st["mounted"]["disk_id"]
+    call("POST", "/api/blocks/2/write", {"payload": payload("SUSPICIOUS-BEFORE")})
+    mstatus, mbody = call("POST", "/api/blocks/2/migrate")
+    check(
+        "迁移可疑块返回成功并登记备用块",
+        mstatus == 200 and mbody["result"]["spare_block"] == 2,
+        str(mbody.get("result", {}).get("spare_filename", "")),
+    )
+    st = state()
+    disk = next(d for d in st["disks"] if d["disk_id"] == mnt)
+    check(
+        "演练页状态显示备用块已占用及对应块号",
+        disk["spare_occupied"] is True and disk["spare_block"] == 2,
+    )
+    _, logical = call("GET", "/api/blocks/2")
+    _, original = call("GET", "/api/blocks/2?source=original")
+    check(
+        "迁走后逻辑读走备用块且内容为迁移时刻内容",
+        logical["result"]["location"] == "spare"
+        and logical["result"]["data"].startswith("SUSPICIOUS-BEFORE"),
+    )
+    check(
+        "原位置字节保留供排查",
+        original["result"]["location"] == "original"
+        and original["result"]["data"].startswith("SUSPICIOUS-BEFORE"),
+    )
+    call("POST", "/api/blocks/2/write", {"payload": payload("AFTER-MIGRATE")})
+    _, after_logical = call("GET", "/api/blocks/2")
+    _, after_original = call("GET", "/api/blocks/2?source=original")
+    check(
+        "迁移后仍用原块号写入，落盘到备用块",
+        after_logical["result"]["location"] == "spare"
+        and after_logical["result"]["data"].startswith("AFTER-MIGRATE")
+        and after_original["result"]["data"].startswith("SUSPICIOUS-BEFORE"),
+    )
+    size_ok = os.path.getsize(os.path.join(DATA_DIR, disk["filename"])) == BLOCK_SIZE * 32
+    check("原镜像大小不变", size_ok)
+
+    # 5b. 备用块已占用：再次迁移被拒绝
+    second_status, second_body = call("POST", "/api/blocks/3/migrate")
+    check(
+        "备用块已占用时拒绝再次迁移(HTTP 409)",
+        second_status == 409 and second_body["type"] == "SpareOccupiedError",
+        second_body.get("error", ""),
+    )
+
+    # 5c. 排队写跨过迁移：迁移前排队、迁移后放行 -> 落到备用块
+    call("POST", "/api/reseed")
+    call("POST", "/api/gate", {"open": False})
+    _, q_before = call("POST", "/api/blocks/6/write", {"payload": payload("QUEUED-BEFORE-MIGRATE")})
+    queued_id = q_before["result"]["write"]["id"]
+    _, orig_before = call("GET", "/api/blocks/6?source=original")
+    orig_before_data = orig_before["result"]["data"]
+    mstatus2, _ = call("POST", "/api/blocks/6/migrate")
+    check("迁移在写入门暂停时仍可执行", mstatus2 == 200)
+    rel_status, rel_body = call("POST", f"/api/pending/{queued_id}/release")
+    _, q_logical = call("GET", "/api/blocks/6")
+    _, q_original = call("GET", "/api/blocks/6?source=original")
+    check(
+        "迁移前排队、迁移后放行的写入落到备用块",
+        rel_status == 200
+        and rel_body["result"]["write"]["status"] == "done"
+        and rel_body["result"]["write"]["location"] == "spare"
+        and q_logical["result"]["data"].startswith("QUEUED-BEFORE-MIGRATE")
+        and q_original["result"]["data"] == orig_before_data,
+        rel_body.get("result", {}).get("write", {}).get("location", ""),
+    )
+
+    # 5d. 迁移失败：原位置仍可读写，备用块仍可选，关闭故障后可重试迁移
+    call("POST", "/api/reseed")
+    call("POST", "/api/gate", {"open": True})
+    call("POST", "/api/blocks/8/write", {"payload": payload("PRE-MIGRATE-FAIL")})
+    call("POST", "/api/fail-simulation", {"enabled": True})
+    fstatus2, fbody2 = call("POST", "/api/blocks/8/migrate")
+    check(
+        "迁移失败沿用故障开关(HTTP 500 SimulatedFlushError)",
+        fstatus2 == 500 and fbody2["type"] == "SimulatedFlushError",
+        fbody2.get("error", ""),
+    )
+    st = state()
+    disk2 = next(d for d in st["disks"] if d["disk_id"] == st["mounted"]["disk_id"])
+    check("迁移失败后备用块仍空闲", disk2["spare_occupied"] is False)
+    _, fail_rd = call("GET", "/api/blocks/8")
+    check(
+        "迁移失败后原位置仍可读且内容未变",
+        fail_rd["result"]["location"] == "original"
+        and fail_rd["result"]["data"].startswith("PRE-MIGRATE-FAIL"),
+    )
+    call("POST", "/api/fail-simulation", {"enabled": False})
+    wstatus, _ = call("POST", "/api/blocks/8/write", {"payload": payload("AFTER-MIGRATE-FAIL")})
+    ok_rd, rd = call("GET", "/api/blocks/8")
+    check(
+        "迁移失败后原位置仍可写",
+        wstatus == 200 and ok_rd == 200 and rd["result"]["data"].startswith("AFTER-MIGRATE-FAIL"),
+    )
+    retry_status, retry_body = call("POST", "/api/blocks/8/migrate")
+    check(
+        "关闭故障后备用块仍可选、重试迁移成功",
+        retry_status == 200 and retry_body["result"]["spare_block"] == 8,
+    )
+    _, retry_logical = call("GET", "/api/blocks/8")
+    check(
+        "重试迁移把先前落盘内容带到备用块",
+        retry_logical["result"]["location"] == "spare"
+        and retry_logical["result"]["data"].startswith("AFTER-MIGRATE-FAIL"),
+    )
+
+    # 5e. 重新播种恢复原位置并腾出备用块
+    call("POST", "/api/reseed")
+    st = state()
+    check("重新播种后备用块全部腾空", all(d["spare_occupied"] is False for d in st["disks"]))
+    _, reseeded = call("GET", "/api/blocks/8")
+    check(
+        "重新播种后恢复原位置读写",
+        reseeded["result"]["location"] == "original" and "seed-8" in reseeded["result"]["data"],
+    )
+    _, spare_free = call("POST", "/api/blocks/9/migrate")
+    check("重新播种后备用块可再次迁移", spare_free["result"]["spare_block"] == 9)
+
     # 汇总
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)
